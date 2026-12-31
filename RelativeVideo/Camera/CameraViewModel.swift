@@ -8,6 +8,10 @@ import UIKit
 @Observable
 final class CameraViewModel {
     static let soundKey = "recordsSound"
+    static let boostKey = "boostsSound"
+    static let savedMessage = "Saved to Photos"
+    static let savedWithoutSmoothingMessage =
+        "Saved to Photos, but with repeated frames: interpolation failed."
 
     private(set) var phase = RecordingPhase.preparing
     private(set) var mode = CaptureMode.slowMotion
@@ -27,17 +31,31 @@ final class CameraViewModel {
         didSet { defaults.set(recordsSound, forKey: Self.soundKey) }
     }
 
+    /// Keeps slowed or sped-up sound where it can be heard.
+    var boostsSound: Bool {
+        didSet { defaults.set(boostsSound, forKey: Self.boostKey) }
+    }
+
+    /// Shown briefly after a tap to focus.
+    private(set) var focusMarker: FocusMarker?
+
+    /// Turns a point in the preview into the camera's 0 to 1 coordinates; supplied by the preview.
+    var devicePoint: (CGPoint) -> CGPoint? = { _ in nil }
+
     /// Clockwise degrees that make a recording upright; supplied by the preview.
     var captureRotationDegrees: () -> Double = { 90 }
 
     let engine = CaptureEngine()
 
+    /// Held only while a video is being saved with the app in the background.
+    private var backgroundTask: BackgroundTask?
     private var chosenFactors: [CaptureMode: Int] = [:]
     private let defaults: UserDefaults
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         recordsSound = defaults.object(forKey: Self.soundKey) as? Bool ?? true
+        boostsSound = defaults.bool(forKey: Self.boostKey)
     }
 
     var factors: [Int] {
@@ -70,6 +88,12 @@ final class CameraViewModel {
     func setRecordsSound(_ newValue: Bool) async {
         guard !isBusy else { return }
         recordsSound = newValue
+        await configure()
+    }
+
+    func setBoostsSound(_ newValue: Bool) async {
+        guard !isBusy else { return }
+        boostsSound = newValue
         await configure()
     }
 
@@ -106,13 +130,33 @@ final class CameraViewModel {
                 position: position,
                 mode: mode,
                 factor: factor,
-                includesAudio: includesAudio
+                includesAudio: includesAudio,
+                boostsAudio: boostsSound
             )
             cameraID = try await engine.configure(setup)
             phase = .ready
         } catch {
             phase = .unavailable(error.localizedDescription)
         }
+    }
+
+    /// Focuses where the preview was tapped, before or during a recording.
+    func focus(at location: CGPoint) async {
+        guard phase == .ready || phase == .recording,
+              let point = devicePoint(location), point.isInPicture,
+              await engine.focus(at: point)
+        else { return }
+        focusMarker = FocusMarker(location: location)
+    }
+
+    func hideFocusMarker() {
+        focusMarker = nil
+    }
+
+    /// Lets go of a tapped focus when the view changes, but holds it through a recording.
+    func subjectAreaChanged() async {
+        guard phase == .ready else { return }
+        await engine.focusAutomatically()
     }
 
     func toggleRecording() async {
@@ -127,9 +171,8 @@ final class CameraViewModel {
     func stopRecording() async {
         guard phase == .recording else { return }
         phase = .saving
-        let backgroundTask = BackgroundTask()
         defer {
-            backgroundTask.end()
+            endBackgroundTask()
             smoothingProgress = nil
             // The screen stays on until here, because smoothing needs the app in front.
             UIApplication.shared.isIdleTimerDisabled = false
@@ -143,7 +186,7 @@ final class CameraViewModel {
                 isLastVideoSaved = false
                 await saveLastVideo()
                 if finished.isMissingSmoothing, isLastVideoSaved {
-                    message = "Saved to Photos, but with repeated frames: interpolation failed."
+                    message = Self.savedWithoutSmoothingMessage
                 }
             }
         } catch {
@@ -152,15 +195,62 @@ final class CameraViewModel {
         phase = .ready
     }
 
+    /// Saves any recording in progress, asking for time to finish it.
+    func enteredBackground() async {
+        if phase == .recording || phase == .saving {
+            backgroundTask = backgroundTask ?? BackgroundTask()
+        }
+        await stopRecording()
+        // The system may shut down an idle writer in the background.
+        await engine.discardPreparedRecorder()
+    }
+
+    func becameActive() async {
+        endBackgroundTask()
+        switch phase {
+        case .unavailable:
+            // Access may have been allowed in Settings.
+            await configure()
+        case .ready:
+            await engine.discardPreparedRecorder()
+            await engine.prepareRecorder()
+        default:
+            break
+        }
+    }
+
+    private func endBackgroundTask() {
+        backgroundTask?.end()
+        backgroundTask = nil
+    }
+
     func saveLastVideo() async {
         guard let lastVideo, !isLastVideoSaved else { return }
         do {
             try await PHPhotoLibrary.saveVideo(at: lastVideo)
             isLastVideoSaved = true
-            message = "Saved to Photos"
+            message = Self.savedMessage
         } catch {
             message = "Not saved to Photos. \(error.localizedDescription)"
         }
+    }
+
+    /// How long a message stays up. `nil` for a problem, which stays until something replaces it.
+    static func displayTime(of message: String) -> Duration? {
+        switch message {
+        case savedMessage: .seconds(3)
+        case savedWithoutSmoothingMessage: .seconds(6)
+        default: nil
+        }
+    }
+
+    /// Removes a message that has had its time, unless the calling task is cancelled first.
+    func expireMessage() async {
+        guard let shown = message, let time = Self.displayTime(of: shown),
+              (try? await Task.sleep(for: time)) != nil,
+              message == shown
+        else { return }
+        message = nil
     }
 
     /// Updates the recording clock until the calling task is cancelled.

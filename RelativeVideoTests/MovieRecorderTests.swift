@@ -40,6 +40,29 @@ struct MovieRecorderTests {
         #expect(abs(samples.frequency(rate: 48_000) - expected) < expected * 0.03)
     }
 
+    @Test(arguments: [
+        (CaptureMode.slowMotion, 16, 200.0),
+        (CaptureMode.timeLapse, 5, 800.0)
+    ])
+    func boostKeepsPitchWithinAnOctave(
+        mode: CaptureMode,
+        factor: Int,
+        expected: Double
+    ) async throws {
+        let seconds = mode == .slowMotion ? 1.0 : 5.0
+        let url = try await record(
+            mode: mode, factor: factor, seconds: seconds, sound: true, boost: true
+        )
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let asset = AVURLAsset(url: url)
+        let audio = try #require(try await asset.loadTracks(withMediaType: .audio).first)
+        let length = try await audio.load(.timeRange).duration.seconds
+        #expect(abs(length - seconds * mode.timeScale(factor: factor)) < 0.1)
+        let samples = try await decode(audio, of: asset)
+        #expect(abs(samples.frequency(rate: 48_000) - expected) < expected * 0.05)
+    }
+
     @Test func soundOffLeavesNoAudioTrack() async throws {
         let url = try await record(mode: .slowMotion, factor: 2, seconds: 0.5, sound: false)
         defer { try? FileManager.default.removeItem(at: url) }
@@ -53,14 +76,20 @@ struct MovieRecorderTests {
         #expect(!FileManager.default.fileExists(atPath: recorder.url.path()))
     }
 
-    private func makeRecorder(mode: CaptureMode, factor: Int, sound: Bool) throws -> MovieRecorder {
+    private func makeRecorder(
+        mode: CaptureMode,
+        factor: Int,
+        sound: Bool,
+        boost: Bool = false
+    ) throws -> MovieRecorder {
         try MovieRecorder(
             url: .temporaryDirectory.appending(path: "\(UUID().uuidString).mov"),
             width: 640,
             height: 360,
             timeScale: mode.timeScale(factor: factor),
             captureFrameRate: mode.captureFrameRate(factor: factor),
-            includesAudio: sound
+            includesAudio: sound,
+            boostsAudio: boost
         )
     }
 
@@ -68,9 +97,10 @@ struct MovieRecorderTests {
         mode: CaptureMode,
         factor: Int,
         seconds: Double,
-        sound: Bool
+        sound: Bool,
+        boost: Bool = false
     ) async throws -> URL {
-        let recorder = try makeRecorder(mode: mode, factor: factor, sound: sound)
+        let recorder = try makeRecorder(mode: mode, factor: factor, sound: sound, boost: boost)
         recorder.rotationDegrees = 90
         let frameRate = mode.captureFrameRate(factor: factor)
         let tone = [Float].sine(400, seconds: seconds, rate: 48_000)

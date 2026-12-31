@@ -1,3 +1,4 @@
+import Accelerate
 import AVFoundation
 import OSLog
 
@@ -6,11 +7,12 @@ import OSLog
 /// Video is first encoded with its frames spaced as they were captured, because encoders keep up
 /// with a fast camera only when the timestamps say the frames are that close together. The
 /// timestamps are stretched to the playback rate afterwards, without encoding the video again.
-/// Audio is retimed as it arrives and kept in its own file until then.
+/// Audio is retimed as it arrives, on its own actor, and kept in its own file until then.
 ///
 /// Not thread safe: the owner must call it from a single isolation domain.
 final class MovieRecorder {
-    let url: URL
+    /// Where the finished video goes. May be set any time before `finish`.
+    var url: URL
     /// Clockwise degrees that make the video upright. May be set any time before `finish`.
     var rotationDegrees = 0.0
 
@@ -18,18 +20,23 @@ final class MovieRecorder {
     private let audioURL: URL
     private let videoWriter: AVAssetWriter
     private let videoInput: AVAssetWriterInput
-    private let audioWriter: AVAssetWriter?
-    private let audioInput: AVAssetWriterInput?
-    private let audioRetimer: AudioRetimer?
+    private let audio: AudioPipeline?
+    private let extractor = MonoAudioExtractor()
     private let captureFrameRate: Int
     /// Frame slots per second in the intermediate video file.
     private let intermediateFrameRate: Int
     private var frameRetimer: FrameRetimer
     private var startTime: CMTime?
-    /// Audio that arrived before the first video frame.
-    private var earlyAudio: [CMSampleBuffer] = []
-    /// Retimed audio waiting for the writer to accept it.
-    private var pendingAudio: [CMSampleBuffer] = []
+    /// Sound that arrived before the first video frame.
+    private var earlyAudio: [AudioChunk] = []
+
+    /// Frames left out because the encoder was not ready for them.
+    private(set) var skippedFrames = 0
+
+    /// Pieces of sound received from the microphone, and the loudest sample among them,
+    /// where 1 is full scale.
+    private(set) var soundPieces = 0
+    private(set) var soundPeak: Float = 0
 
     /// Duration of the saved video so far, in seconds.
     var outputDuration: Double {
@@ -41,10 +48,10 @@ final class MovieRecorder {
         videoInput.isReadyForMoreMediaData
     }
 
-    /// Whether the writers can still take data. The system may shut down a writer that was
+    /// Whether the video can still be written. The system may shut down a writer that was
     /// created long before it is used.
     var isUsable: Bool {
-        [videoWriter, audioWriter].compactMap(\.self).allSatisfy { $0.status == .writing }
+        videoWriter.status == .writing
     }
 
     init(
@@ -53,7 +60,8 @@ final class MovieRecorder {
         height: Int,
         timeScale: Double,
         captureFrameRate: Int,
-        includesAudio: Bool
+        includesAudio: Bool,
+        boostsAudio: Bool = false
     ) throws {
         self.url = url
         self.captureFrameRate = captureFrameRate
@@ -84,39 +92,25 @@ final class MovieRecorder {
         guard videoWriter.canAdd(videoInput) else { throw RecordingError.cannotConfigureWriter }
         videoWriter.add(videoInput)
 
-        if includesAudio {
-            let audioSettings: [String: Any] = [
-                AVFormatIDKey: kAudioFormatMPEG4AAC,
-                AVSampleRateKey: 48_000,
-                AVNumberOfChannelsKey: 1,
-                AVEncoderBitRateKey: 96_000
-            ]
-            let writer = try AVAssetWriter(outputURL: audioURL, fileType: .m4a)
-            let input = AVAssetWriterInput(mediaType: .audio, outputSettings: audioSettings)
-            input.expectsMediaDataInRealTime = true
-            guard writer.canAdd(input) else { throw RecordingError.cannotConfigureWriter }
-            writer.add(input)
-            audioWriter = writer
-            audioInput = input
-            audioRetimer = AudioRetimer(timeScale: timeScale)
-        } else {
-            audioWriter = nil
-            audioInput = nil
-            audioRetimer = nil
-        }
+        audio = includesAudio
+            ? try AudioPipeline(url: audioURL, timeScale: timeScale, isBoosted: boostsAudio)
+            : nil
 
-        for writer in [videoWriter, audioWriter].compactMap(\.self) {
-            guard writer.startWriting() else { throw RecordingError.failure(of: writer) }
-            writer.startSession(atSourceTime: .zero)
+        guard videoWriter.startWriting() else {
+            throw RecordingError.failure(of: videoWriter)
         }
+        videoWriter.startSession(atSourceTime: .zero)
     }
 
     func appendVideo(_ buffer: CMSampleBuffer) throws {
-        try checkWriters()
+        try checkWriter()
         let start = startTime ?? buffer.presentationTimeStamp
         let isFirstFrame = startTime == nil
         startTime = start
 
+        if !videoInput.isReadyForMoreMediaData {
+            skippedFrames += 1
+        }
         var retimer = frameRetimer
         let elapsed = (buffer.presentationTimeStamp - start).seconds
         // A frame the encoder cannot take yet is left out without claiming its slot.
@@ -136,26 +130,28 @@ final class MovieRecorder {
         }
 
         if isFirstFrame {
-            let waiting = earlyAudio
-            earlyAudio = []
-            for audio in waiting {
-                try appendAudio(audio)
+            for chunk in earlyAudio {
+                audio?.append(chunk, start: start)
             }
+            earlyAudio = []
         }
-        try drainAudio()
     }
 
     func appendAudio(_ buffer: CMSampleBuffer) throws {
-        guard let audioRetimer else { return }
-        try checkWriters()
-        guard let startTime else {
-            earlyAudio = Array((earlyAudio + [buffer]).suffix(20))
-            return
+        guard let audio else { return }
+        let (samples, sampleRate) = try extractor.samples(from: buffer)
+        soundPieces += 1
+        soundPeak = max(soundPeak, vDSP.maximumMagnitude(samples))
+        let chunk = AudioChunk(
+            samples: samples,
+            sampleRate: sampleRate,
+            time: buffer.presentationTimeStamp
+        )
+        if let startTime {
+            audio.append(chunk, start: startTime)
+        } else {
+            earlyAudio = Array((earlyAudio + [chunk]).suffix(20))
         }
-        if let retimed = try audioRetimer.retime(buffer, start: startTime) {
-            pendingAudio.append(retimed)
-        }
-        try drainAudio()
     }
 
     /// Completes the file.
@@ -169,32 +165,14 @@ final class MovieRecorder {
             cancel()
             throw RecordingError.noFrames
         }
-        try checkWriters()
+        try checkWriter()
         videoInput.markAsFinished()
         await videoWriter.finishWriting()
         guard videoWriter.status == .completed else {
             throw RecordingError.failure(of: videoWriter)
         }
 
-        var hasAudio = false
-        if let audioWriter, let audioInput, let audioRetimer {
-            if let tail = try audioRetimer.finish() {
-                pendingAudio.append(tail)
-            }
-            while !pendingAudio.isEmpty {
-                try checkWriters()
-                try drainAudio()
-                if !pendingAudio.isEmpty {
-                    try await Task.sleep(for: .milliseconds(10))
-                }
-            }
-            audioInput.markAsFinished()
-            await audioWriter.finishWriting()
-            guard audioWriter.status == .completed else {
-                throw RecordingError.failure(of: audioWriter)
-            }
-            hasAudio = true
-        }
+        let hasAudio = try await audio?.finish() ?? false
 
         // The camera could not deliver a frame for every output frame.
         let needsSmoothing = intermediateFrameRate > captureFrameRate
@@ -248,9 +226,9 @@ final class MovieRecorder {
     }
 
     func cancel() {
-        let writers = [videoWriter, audioWriter].compactMap(\.self)
-        for writer in writers where writer.status == .writing {
-            writer.cancelWriting()
+        audio?.cancel()
+        if videoWriter.status == .writing {
+            videoWriter.cancelWriting()
         }
         removeIntermediates()
     }
@@ -260,17 +238,9 @@ final class MovieRecorder {
         try? FileManager.default.removeItem(at: audioURL)
     }
 
-    private func drainAudio() throws {
-        guard let audioWriter, let audioInput else { return }
-        while let next = pendingAudio.first, audioInput.isReadyForMoreMediaData {
-            guard audioInput.append(next) else { throw RecordingError.failure(of: audioWriter) }
-            pendingAudio.removeFirst()
-        }
-    }
-
-    private func checkWriters() throws {
-        for writer in [videoWriter, audioWriter].compactMap(\.self) where writer.status == .failed {
-            throw RecordingError.failure(of: writer)
+    private func checkWriter() throws {
+        if videoWriter.status == .failed {
+            throw RecordingError.failure(of: videoWriter)
         }
     }
 }

@@ -57,30 +57,24 @@ actor CaptureEngine: NSObject {
         }
 
         discardPreparedRecorder()
-        session.beginConfiguration()
-        do {
+        // Rebuilding the session freezes the screen, so only do as much as has changed.
+        if newSetup.needsNewFormat(after: setup) {
+            let needsInputs = newSetup.needsNewInputs(after: setup)
+            // Unknown until the changes below succeed.
+            setup = nil
+            session.beginConfiguration()
             defer { session.commitConfiguration() }
-            session.inputs.forEach { session.removeInput($0) }
-            session.outputs.forEach { session.removeOutput($0) }
-
-            try add(AVCaptureDeviceInput(device: device))
-            // If recording ever falls behind, lose frames rather than stall the camera.
-            videoOutput.alwaysDiscardsLateVideoFrames = true
-            videoOutput.setSampleBufferDelegate(self, queue: queue)
-            try add(videoOutput)
-
-            if newSetup.includesAudio, let microphone = AVCaptureDevice.default(for: .audio) {
-                try add(AVCaptureDeviceInput(device: microphone))
-                audioOutput.setSampleBufferDelegate(self, queue: queue)
-                try add(audioOutput)
+            if needsInputs {
+                try connect(device, includesAudio: newSetup.includesAudio)
             }
-
             try device.lockForConfiguration()
             defer { device.unlockForConfiguration() }
             device.activeFormat = format
             let duration = CMTime(value: 1, timescale: CMTimeScale(frameRate))
             device.activeVideoMinFrameDuration = duration
             device.activeVideoMaxFrameDuration = duration
+            // A camera used before may still be holding a tapped focus.
+            device.aim(at: .pictureCenter, focusMode: .continuousAutoFocus)
         }
         setup = newSetup
         if !session.isRunning {
@@ -88,6 +82,31 @@ actor CaptureEngine: NSObject {
         }
         prepareRecorder()
         return device.uniqueID
+    }
+
+    /// Focuses and exposes on a tapped point, and holds that focus. Returns `false` if the camera
+    /// cannot.
+    func focus(at point: CGPoint) -> Bool {
+        guard let device = videoDevice, (try? device.lockForConfiguration()) != nil else {
+            return false
+        }
+        defer { device.unlockForConfiguration() }
+        let isAimed = device.aim(at: point, focusMode: .autoFocus)
+        // Reports when the view has changed enough to go back to automatic.
+        device.isSubjectAreaChangeMonitoringEnabled = isAimed
+        return isAimed
+    }
+
+    /// Undoes a tapped focus.
+    func focusAutomatically() {
+        guard let device = videoDevice, (try? device.lockForConfiguration()) != nil else { return }
+        defer { device.unlockForConfiguration() }
+        device.aim(at: .pictureCenter, focusMode: .continuousAutoFocus)
+        device.isSubjectAreaChangeMonitoringEnabled = false
+    }
+
+    private var videoDevice: AVCaptureDevice? {
+        (session.inputs.first as? AVCaptureDeviceInput)?.device
     }
 
     /// Gets the next recording ready, so that starting it costs the camera nothing.
@@ -118,6 +137,18 @@ actor CaptureEngine: NSObject {
         recorder = next
         diagnostics = RecordingDiagnostics()
         diagnostics.wasPrepared = ready != nil
+        if let setup {
+            // Named now, not when the recorder was prepared, so that the time is the recording's.
+            let name = String.recordingName(
+                mode: setup.mode,
+                factor: setup.factor,
+                date: .now
+            )
+            next.url = .documentsDirectory.appending(path: name)
+            let rate = setup.mode.captureFrameRate(factor: setup.factor)
+            let boost = setup.boostsAudio ? ", boosted" : ""
+            diagnostics.settings = "\(setup.mode.title) \(setup.factor)× at \(rate) fps\(boost)"
+        }
         diagnostics.startup = (ContinuousClock.now - started) / .seconds(1)
     }
 
@@ -126,6 +157,7 @@ actor CaptureEngine: NSObject {
               let input = session.inputs.first as? AVCaptureDeviceInput
         else { throw CameraError.cannotConfigure }
         let size = input.device.activeFormat.formatDescription.dimensions
+        // Only names the working files; `startRecording` names the video.
         let name = "RelativeVideo-\(UUID().uuidString).mov"
         return try MovieRecorder(
             url: .documentsDirectory.appending(path: name),
@@ -133,8 +165,26 @@ actor CaptureEngine: NSObject {
             height: Int(size.height),
             timeScale: setup.mode.timeScale(factor: setup.factor),
             captureFrameRate: setup.mode.captureFrameRate(factor: setup.factor),
-            includesAudio: session.outputs.contains(audioOutput)
+            includesAudio: session.outputs.contains(audioOutput),
+            boostsAudio: setup.boostsAudio
         )
+    }
+
+    private func connect(_ device: AVCaptureDevice, includesAudio: Bool) throws {
+        session.inputs.forEach { session.removeInput($0) }
+        session.outputs.forEach { session.removeOutput($0) }
+
+        try add(AVCaptureDeviceInput(device: device))
+        // If recording ever falls behind, lose frames rather than stall the camera.
+        videoOutput.alwaysDiscardsLateVideoFrames = true
+        videoOutput.setSampleBufferDelegate(self, queue: queue)
+        try add(videoOutput)
+
+        if includesAudio, let microphone = AVCaptureDevice.default(for: .audio) {
+            try add(AVCaptureDeviceInput(device: microphone))
+            audioOutput.setSampleBufferDelegate(self, queue: queue)
+            try add(audioOutput)
+        }
     }
 
     func stopRecording(
@@ -143,6 +193,9 @@ actor CaptureEngine: NSObject {
         guard let finished = recorder else { return nil }
         // Cleared first so that no more buffers reach it while it finishes.
         recorder = nil
+        diagnostics.encoderSkippedFrames = finished.skippedFrames
+        diagnostics.soundPieces = finished.soundPieces
+        diagnostics.soundPeak = finished.soundPeak
         logger.notice("\(self.diagnostics.summary, privacy: .public)")
         defer { prepareRecorder() }
         return try await finished.finish(smoothingProgress: smoothingProgress)
@@ -162,9 +215,9 @@ actor CaptureEngine: NSObject {
         session.addOutput(output)
     }
 
-    private func noteDroppedFrame() {
+    private func noteDroppedFrame(reason: String) {
         if recorder != nil {
-            diagnostics.dropped()
+            diagnostics.dropped(reason: reason)
         }
     }
 
@@ -179,7 +232,9 @@ actor CaptureEngine: NSObject {
                     duration: (ContinuousClock.now - started) / .seconds(1)
                 )
             } else {
+                let started = ContinuousClock.now
                 try recorder.appendAudio(buffer)
+                diagnostics.appendedAudio(duration: (ContinuousClock.now - started) / .seconds(1))
             }
         } catch {
             self.recorder = nil
@@ -210,8 +265,14 @@ extension CaptureEngine: AVCaptureVideoDataOutputSampleBufferDelegate,
         from connection: AVCaptureConnection
     ) {
         guard output is AVCaptureVideoDataOutput else { return }
+        let attachment = CMGetAttachment(
+            sampleBuffer,
+            key: kCMSampleBufferAttachmentKey_DroppedFrameReason,
+            attachmentModeOut: nil
+        )
+        let reason = attachment as? String ?? "unknown"
         assumeIsolated { engine in
-            engine.noteDroppedFrame()
+            engine.noteDroppedFrame(reason: reason)
         }
     }
 }

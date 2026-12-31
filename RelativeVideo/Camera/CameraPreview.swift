@@ -11,6 +11,9 @@ struct CameraPreview: UIViewRepresentable {
         // Shows exactly what will be recorded.
         view.previewLayer?.videoGravity = .resizeAspect
         model.captureRotationDegrees = { [weak view] in view?.captureRotationDegrees ?? 90 }
+        model.devicePoint = { [weak view] location in
+            view?.previewLayer?.captureDevicePointConverted(fromLayerPoint: location)
+        }
         return view
     }
 

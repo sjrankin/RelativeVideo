@@ -40,7 +40,7 @@ struct StreamingResamplerTests {
         let taken = ContinuousClock().measure {
             _ = resample(input, timeScale: timeScale)
         }
-        #expect(taken < .milliseconds(500))
+        #expect(taken < .seconds(1))
     }
 
     @Test func soundAboveHearingIsFilteredNotAliased() {

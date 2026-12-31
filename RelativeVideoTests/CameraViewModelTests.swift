@@ -17,4 +17,17 @@ struct CameraViewModelTests {
         CameraViewModel(defaults: defaults).recordsSound = false
         #expect(!CameraViewModel(defaults: defaults).recordsSound)
     }
+
+    @Test func boostIsOffByDefaultAndRemembered() throws {
+        let defaults = try makeDefaults()
+        let model = CameraViewModel(defaults: defaults)
+        #expect(!model.boostsSound)
+        model.boostsSound = true
+        #expect(CameraViewModel(defaults: defaults).boostsSound)
+    }
+
+    @Test func savedMessagesGoAwayButProblemsStay() {
+        #expect(CameraViewModel.displayTime(of: CameraViewModel.savedMessage) == .seconds(3))
+        #expect(CameraViewModel.displayTime(of: "Not saved to Photos.") == nil)
+    }
 }
