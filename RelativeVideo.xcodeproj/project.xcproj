@@ -15,6 +15,7 @@
   "files": [
     { "kind": "folder", "path": "RelativeVideo", "target-membership": [ "RelativeVideo" ] },
     { "kind": "folder", "path": "RelativeVideoTests", "target-membership": [ "RelativeVideoTests" ] },
+    { "path": "Icons/RelativeCameraIcons.icon", "target-membership": [ "RelativeVideo/resources" ] },
     {
       "kind": "group",
       "name": "Products",
