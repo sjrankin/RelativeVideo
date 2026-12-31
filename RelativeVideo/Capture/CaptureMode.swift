@@ -7,6 +7,9 @@ enum CaptureMode: String, CaseIterable, Identifiable, Sendable {
 
     /// Frame rate of every saved video.
     static let playbackFrameRate = 30
+    /// The fastest the camera is asked to run. Slow motion beyond what this rate can fill
+    /// shows each captured frame more than once.
+    static let maximumCaptureFrameRate = 240
 
     var id: Self { self }
 
@@ -21,7 +24,7 @@ enum CaptureMode: String, CaseIterable, Identifiable, Sendable {
     /// slower; for time-lapse it means four times faster.
     var factors: [Int] {
         switch self {
-        case .slowMotion: [2, 4, 8]
+        case .slowMotion: [2, 4, 8, 16]
         case .timeLapse: [2, 5, 10, 15, 30]
         }
     }
@@ -44,7 +47,7 @@ enum CaptureMode: String, CaseIterable, Identifiable, Sendable {
     /// The frame rate the camera must run at.
     func captureFrameRate(factor: Int) -> Int {
         switch self {
-        case .slowMotion: Self.playbackFrameRate * factor
+        case .slowMotion: min(Self.playbackFrameRate * factor, Self.maximumCaptureFrameRate)
         case .timeLapse: Self.playbackFrameRate
         }
     }

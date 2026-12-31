@@ -2,7 +2,7 @@ import AVFoundation
 
 /// Records captured video frames and audio, then combines them into a retimed movie file.
 ///
-/// Video is first encoded with its frames spaced at the capture rate, because encoders keep up
+/// Video is first encoded with its frames spaced as they were captured, because encoders keep up
 /// with a fast camera only when the timestamps say the frames are that close together. The
 /// timestamps are stretched to the playback rate afterwards, without encoding the video again.
 /// Audio is retimed as it arrives and kept in its own file until then.
@@ -18,7 +18,8 @@ final class MovieRecorder {
     private let audioWriter: AVAssetWriter?
     private let audioInput: AVAssetWriterInput?
     private let audioRetimer: AudioRetimer?
-    private let captureFrameRate: Int
+    /// Frame slots per second in the intermediate video file.
+    private let intermediateFrameRate: Int
     private var frameRetimer: FrameRetimer
     private var startTime: CMTime?
     /// Audio that arrived before the first video frame.
@@ -46,7 +47,9 @@ final class MovieRecorder {
         includesAudio: Bool
     ) throws {
         self.url = url
-        self.captureFrameRate = captureFrameRate
+        // Slow motion slots are as far apart as the output slots are in real time, which is
+        // closer than the camera delivers frames when a frame has to be shown more than once.
+        intermediateFrameRate = CaptureMode.playbackFrameRate * max(1, Int(timeScale.rounded()))
         frameRetimer = FrameRetimer(timeScale: timeScale)
         let name = url.deletingPathExtension().lastPathComponent
         videoURL = .temporaryDirectory.appending(path: "\(name)-video.mov")
@@ -110,7 +113,7 @@ final class MovieRecorder {
         // A frame the encoder cannot take yet is left out without claiming its slot.
         if videoInput.isReadyForMoreMediaData,
            let index = retimer.frameIndex(forElapsed: elapsed) {
-            let rate = CMTimeScale(captureFrameRate)
+            let rate = CMTimeScale(intermediateFrameRate)
             let timing = CMSampleTimingInfo(
                 duration: CMTime(value: 1, timescale: rate),
                 presentationTimeStamp: CMTime(value: CMTimeValue(index), timescale: rate),
@@ -184,7 +187,7 @@ final class MovieRecorder {
             videoURL: videoURL,
             audioURL: hasAudio ? audioURL : nil,
             videoStretch: CMTimeMake(
-                value: Int64(captureFrameRate),
+                value: Int64(intermediateFrameRate),
                 timescale: Int32(frameRetimer.frameRate)
             ),
             duration: CMTime(

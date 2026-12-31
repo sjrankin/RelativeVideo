@@ -58,7 +58,8 @@ actor CaptureEngine: NSObject {
             session.outputs.forEach { session.removeOutput($0) }
 
             try add(AVCaptureDeviceInput(device: device))
-            videoOutput.alwaysDiscardsLateVideoFrames = false
+            // If recording ever falls behind, lose frames rather than stall the camera.
+            videoOutput.alwaysDiscardsLateVideoFrames = true
             videoOutput.setSampleBufferDelegate(self, queue: queue)
             try add(videoOutput)
 

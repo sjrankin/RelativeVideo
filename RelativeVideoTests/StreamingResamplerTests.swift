@@ -13,13 +13,13 @@ struct StreamingResamplerTests {
         return output + resampler.finish()
     }
 
-    @Test(arguments: [2.0, 4, 8, 0.5, 0.2, 0.1, 1.0 / 15, 1.0 / 30])
+    @Test(arguments: [2.0, 4, 8, 16, 0.5, 0.2, 0.1, 1.0 / 15, 1.0 / 30])
     func durationFollowsTimeScale(timeScale: Double) {
         let output = resample(.sine(400, seconds: 1, rate: rate), timeScale: timeScale)
         #expect(abs(Double(output.count) - rate * timeScale) <= 1)
     }
 
-    @Test(arguments: [2.0, 4, 8, 0.5, 0.2, 0.1])
+    @Test(arguments: [2.0, 4, 8, 16, 0.5, 0.2, 0.1])
     func pitchMovesOppositeToDuration(timeScale: Double) {
         let output = resample(.sine(400, seconds: 2, rate: rate), timeScale: timeScale)
         let expected = 400 / timeScale
@@ -31,6 +31,16 @@ struct StreamingResamplerTests {
         let input = [Float].sine(700, seconds: 0.25, rate: rate)
         let whole = resample(input, timeScale: 4, chunk: input.count)
         #expect(resample(input, timeScale: 4, chunk: 113) == whole)
+    }
+
+    /// Tests are debug builds, which is where slow code here once stalled the camera.
+    @Test(arguments: [16.0, 1.0 / 30])
+    func runsFarFasterThanRealTime(timeScale: Double) {
+        let input = [Float].sine(400, seconds: 1, rate: rate)
+        let taken = ContinuousClock().measure {
+            _ = resample(input, timeScale: timeScale)
+        }
+        #expect(taken < .milliseconds(500))
     }
 
     @Test func soundAboveHearingIsFilteredNotAliased() {
