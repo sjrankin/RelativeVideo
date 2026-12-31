@@ -6,10 +6,18 @@ struct StatusBanner: View {
 
     var body: some View {
         if model.phase == .saving {
-            ProgressView("Saving…")
-                .padding()
-                .background(.regularMaterial, in: .capsule)
-                .padding()
+            Group {
+                if let fraction = model.smoothingProgress {
+                    ProgressView(value: fraction) {
+                        Text("Smoothing… Keep the app open.")
+                    }
+                } else {
+                    ProgressView("Saving…")
+                }
+            }
+            .padding()
+            .background(.regularMaterial, in: .rect(cornerRadius: 12))
+            .padding()
         } else if let message = model.message {
             HStack {
                 Text(message)

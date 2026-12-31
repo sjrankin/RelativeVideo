@@ -20,6 +20,8 @@ final class CameraViewModel {
     private(set) var lastVideo: URL?
     private(set) var isLastVideoSaved = false
     private(set) var message: String?
+    /// Fraction of in-between frames made, while saving a video that needs them.
+    private(set) var smoothingProgress: Double?
 
     var recordsSound: Bool {
         didSet { defaults.set(recordsSound, forKey: Self.soundKey) }
@@ -125,15 +127,24 @@ final class CameraViewModel {
     func stopRecording() async {
         guard phase == .recording else { return }
         phase = .saving
-        UIApplication.shared.isIdleTimerDisabled = false
-        // Keeps the app running long enough to finish the file if it was sent to the background.
-        let task = UIApplication.shared.beginBackgroundTask()
-        defer { UIApplication.shared.endBackgroundTask(task) }
+        let backgroundTask = BackgroundTask()
+        defer {
+            backgroundTask.end()
+            smoothingProgress = nil
+            // The screen stays on until here, because smoothing needs the app in front.
+            UIApplication.shared.isIdleTimerDisabled = false
+        }
         do {
-            if let url = try await engine.stopRecording() {
-                lastVideo = url
+            let finished = try await engine.stopRecording { [weak self] fraction in
+                Task { @MainActor in self?.showSmoothing(fraction) }
+            }
+            if let finished {
+                lastVideo = finished.url
                 isLastVideoSaved = false
                 await saveLastVideo()
+                if finished.isMissingSmoothing, isLastVideoSaved {
+                    message = "Saved to Photos, but with repeated frames: smoothing failed."
+                }
             }
         } catch {
             message = error.localizedDescription
@@ -183,6 +194,11 @@ final class CameraViewModel {
         } catch {
             message = error.localizedDescription
         }
+    }
+
+    private func showSmoothing(_ fraction: Double) {
+        guard phase == .saving else { return }
+        smoothingProgress = fraction
     }
 
     private func recordingFailed(_ reason: String) {

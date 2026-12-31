@@ -26,8 +26,10 @@ struct MovieRecorderTests {
 
         #expect(abs(videoLength - seconds * timeScale) < 0.1)
         #expect(abs(audioLength - videoLength) < 0.1)
-        // At 16 times slower each frame is held for two output frames.
-        let expectedFrameRate: Float = factor == 16 && mode == .slowMotion ? 15 : 30
+        // At 16 times slower each frame is held for two output frames, unless the device can
+        // make new ones.
+        let isHeld = factor == 16 && mode == .slowMotion && !FrameInterpolator.isSupported
+        let expectedFrameRate: Float = isHeld ? 15 : 30
         #expect(abs(frameRate - expectedFrameRate) < 1)
 
         let samples = try await decode(audio, of: asset)
@@ -93,7 +95,7 @@ struct MovieRecorderTests {
                 audioStart += chunk
             }
         }
-        return try await recorder.finish()
+        return try await recorder.finish().url
     }
 
     private func videoFrame(at seconds: Double) throws -> CMSampleBuffer {

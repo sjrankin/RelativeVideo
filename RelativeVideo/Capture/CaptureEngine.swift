@@ -99,11 +99,13 @@ actor CaptureEngine: NSObject {
         )
     }
 
-    func stopRecording() async throws -> URL? {
+    func stopRecording(
+        smoothingProgress: @Sendable (Double) -> Void
+    ) async throws -> FinishedRecording? {
         guard let finished = recorder else { return nil }
         // Cleared first so that no more buffers reach it while it finishes.
         recorder = nil
-        return try await finished.finish()
+        return try await finished.finish(smoothingProgress: smoothingProgress)
     }
 
     private func camera(at position: AVCaptureDevice.Position) -> AVCaptureDevice? {

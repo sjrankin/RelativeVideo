@@ -1,4 +1,5 @@
 import AVFoundation
+import OSLog
 
 /// Records captured video frames and audio, then combines them into a retimed movie file.
 ///
@@ -18,6 +19,7 @@ final class MovieRecorder {
     private let audioWriter: AVAssetWriter?
     private let audioInput: AVAssetWriterInput?
     private let audioRetimer: AudioRetimer?
+    private let captureFrameRate: Int
     /// Frame slots per second in the intermediate video file.
     private let intermediateFrameRate: Int
     private var frameRetimer: FrameRetimer
@@ -47,6 +49,7 @@ final class MovieRecorder {
         includesAudio: Bool
     ) throws {
         self.url = url
+        self.captureFrameRate = captureFrameRate
         // Slow motion slots are as far apart as the output slots are in real time, which is
         // closer than the camera delivers frames when a frame has to be shown more than once.
         intermediateFrameRate = CaptureMode.playbackFrameRate * max(1, Int(timeScale.rounded()))
@@ -149,8 +152,12 @@ final class MovieRecorder {
         try drainAudio()
     }
 
-    /// Completes the file and returns its location.
-    func finish() async throws -> URL {
+    /// Completes the file.
+    /// - Parameter smoothingProgress: Called with the fraction done while in-between frames
+    ///   are being made.
+    func finish(
+        smoothingProgress: @Sendable (Double) -> Void = { _ in }
+    ) async throws -> FinishedRecording {
         defer { removeIntermediates() }
         guard frameRetimer.lastFrameIndex >= 0 else {
             cancel()
@@ -183,20 +190,54 @@ final class MovieRecorder {
             hasAudio = true
         }
 
+        // The camera could not deliver a frame for every output frame.
+        let needsSmoothing = intermediateFrameRate > captureFrameRate
+        var smoothedURL: URL?
+        if needsSmoothing, FrameInterpolator.isSupported {
+            smoothedURL = await smoothVideo(progress: smoothingProgress)
+        }
+        defer {
+            if let smoothedURL {
+                try? FileManager.default.removeItem(at: smoothedURL)
+            }
+        }
+
+        let rate = CMTimeScale(frameRetimer.frameRate)
         let remuxer = MovieRemuxer(
-            videoURL: videoURL,
+            videoURL: smoothedURL ?? videoURL,
             audioURL: hasAudio ? audioURL : nil,
-            videoStretch: CMTimeMake(
-                value: Int64(intermediateFrameRate),
-                timescale: Int32(frameRetimer.frameRate)
-            ),
+            // The smoothed video is already at the playback rate.
+            videoStretch: smoothedURL == nil
+                ? CMTime(value: CMTimeValue(intermediateFrameRate), timescale: rate)
+                : CMTime(value: 1, timescale: 1),
             duration: CMTime(
                 value: CMTimeValue(frameRetimer.lastFrameIndex + 1),
-                timescale: CMTimeScale(frameRetimer.frameRate)
+                timescale: rate
             )
         )
         try await remuxer.write(to: url)
-        return url
+        return FinishedRecording(
+            url: url,
+            isMissingSmoothing: needsSmoothing && smoothedURL == nil
+        )
+    }
+
+    /// Returns `nil` on failure, so that the recording is still saved, only less smooth.
+    private func smoothVideo(progress: @Sendable (Double) -> Void) async -> URL? {
+        let output = videoURL.deletingPathExtension().appendingPathExtension("smooth.mov")
+        let interpolator = FrameInterpolator(
+            sourceURL: videoURL,
+            outputURL: output,
+            sourceSlotRate: intermediateFrameRate
+        )
+        do {
+            try await interpolator.write(progress: progress)
+            return output
+        } catch {
+            Logger().error("Smoothing failed: \(error)")
+            try? FileManager.default.removeItem(at: output)
+            return nil
+        }
     }
 
     func cancel() {
