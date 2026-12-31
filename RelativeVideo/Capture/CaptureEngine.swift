@@ -1,4 +1,5 @@
 import AVFoundation
+import OSLog
 
 /// Owns the capture session and the recorder. All of its work runs on one serial queue, which is
 /// also the queue AVFoundation delivers sample buffers on.
@@ -10,6 +11,10 @@ actor CaptureEngine: NSObject {
     private let videoOutput = AVCaptureVideoDataOutput()
     private let audioOutput = AVCaptureAudioDataOutput()
     private var recorder: MovieRecorder?
+    /// Created ahead of time, because doing it when recording starts stalls the camera.
+    private var preparedRecorder: MovieRecorder?
+    private var diagnostics = RecordingDiagnostics()
+    private let logger = Logger(subsystem: "RelativeVideo", category: "capture")
     private var setup: CameraSetup?
     private var failureHandler: (@Sendable (String) -> Void)?
 
@@ -51,6 +56,7 @@ actor CaptureEngine: NSObject {
             throw CameraError.unsupportedSpeed
         }
 
+        discardPreparedRecorder()
         session.beginConfiguration()
         do {
             defer { session.commitConfiguration() }
@@ -80,19 +86,51 @@ actor CaptureEngine: NSObject {
         if !session.isRunning {
             session.startRunning()
         }
+        prepareRecorder()
         return device.uniqueID
     }
 
-    func startRecording(to url: URL, rotationDegrees: Double) throws {
+    /// Gets the next recording ready, so that starting it costs the camera nothing.
+    func prepareRecorder() {
+        guard recorder == nil, preparedRecorder == nil else { return }
+        do {
+            preparedRecorder = try makeRecorder()
+        } catch {
+            // Starting a recording tries again and reports the problem.
+            logger.error("Could not prepare a recorder: \(error)")
+        }
+    }
+
+    func discardPreparedRecorder() {
+        preparedRecorder?.cancel()
+        preparedRecorder = nil
+    }
+
+    func startRecording(rotationDegrees: Double) throws {
+        let started = ContinuousClock.now
+        let ready = preparedRecorder.flatMap { $0.isUsable ? $0 : nil }
+        if ready == nil {
+            discardPreparedRecorder()
+        }
+        let next = try ready ?? makeRecorder()
+        preparedRecorder = nil
+        next.rotationDegrees = rotationDegrees
+        recorder = next
+        diagnostics = RecordingDiagnostics()
+        diagnostics.wasPrepared = ready != nil
+        diagnostics.startup = (ContinuousClock.now - started) / .seconds(1)
+    }
+
+    private func makeRecorder() throws -> MovieRecorder {
         guard let setup,
               let input = session.inputs.first as? AVCaptureDeviceInput
         else { throw CameraError.cannotConfigure }
         let size = input.device.activeFormat.formatDescription.dimensions
-        recorder = try MovieRecorder(
-            url: url,
+        let name = "RelativeVideo-\(UUID().uuidString).mov"
+        return try MovieRecorder(
+            url: .documentsDirectory.appending(path: name),
             width: Int(size.width),
             height: Int(size.height),
-            rotationDegrees: rotationDegrees,
             timeScale: setup.mode.timeScale(factor: setup.factor),
             captureFrameRate: setup.mode.captureFrameRate(factor: setup.factor),
             includesAudio: session.outputs.contains(audioOutput)
@@ -105,6 +143,8 @@ actor CaptureEngine: NSObject {
         guard let finished = recorder else { return nil }
         // Cleared first so that no more buffers reach it while it finishes.
         recorder = nil
+        logger.notice("\(self.diagnostics.summary, privacy: .public)")
+        defer { prepareRecorder() }
         return try await finished.finish(smoothingProgress: smoothingProgress)
     }
 
@@ -122,11 +162,22 @@ actor CaptureEngine: NSObject {
         session.addOutput(output)
     }
 
+    private func noteDroppedFrame() {
+        if recorder != nil {
+            diagnostics.dropped()
+        }
+    }
+
     private func handle(_ buffer: CMSampleBuffer, isVideo: Bool) {
         guard let recorder else { return }
         do {
             if isVideo {
+                let started = ContinuousClock.now
                 try recorder.appendVideo(buffer)
+                diagnostics.appended(
+                    timestamp: buffer.presentationTimeStamp.seconds,
+                    duration: (ContinuousClock.now - started) / .seconds(1)
+                )
             } else {
                 try recorder.appendAudio(buffer)
             }
@@ -150,6 +201,17 @@ extension CaptureEngine: AVCaptureVideoDataOutputSampleBufferDelegate,
         // Delivered on `queue`, which is this actor's executor.
         assumeIsolated { engine in
             engine.handle(buffer, isVideo: isVideo)
+        }
+    }
+
+    nonisolated func captureOutput(
+        _ output: AVCaptureOutput,
+        didDrop sampleBuffer: CMSampleBuffer,
+        from connection: AVCaptureConnection
+    ) {
+        guard output is AVCaptureVideoDataOutput else { return }
+        assumeIsolated { engine in
+            engine.noteDroppedFrame()
         }
     }
 }

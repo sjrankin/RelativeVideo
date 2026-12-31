@@ -36,10 +36,18 @@ struct CameraView: View {
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase == .background {
                 // The system pauses and resumes the camera itself.
-                Task { await model.stopRecording() }
-            } else if newPhase == .active, case .unavailable = model.phase {
-                // Access may have been allowed in Settings.
-                Task { await model.configure() }
+                Task {
+                    await model.stopRecording()
+                    // The system may shut down an idle writer in the background.
+                    await model.engine.discardPreparedRecorder()
+                }
+            } else if newPhase == .active {
+                if case .unavailable = model.phase {
+                    // Access may have been allowed in Settings.
+                    Task { await model.configure() }
+                } else if model.phase == .ready {
+                    Task { await model.engine.prepareRecorder() }
+                }
             }
         }
     }

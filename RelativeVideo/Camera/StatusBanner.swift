@@ -9,7 +9,7 @@ struct StatusBanner: View {
             Group {
                 if let fraction = model.smoothingProgress {
                     ProgressView(value: fraction) {
-                        Text("Smoothing… Keep the app open.")
+                        Text("Interpolating… Keep the app open.")
                     }
                 } else {
                     ProgressView("Saving…")

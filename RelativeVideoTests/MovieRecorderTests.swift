@@ -32,6 +32,9 @@ struct MovieRecorderTests {
         let expectedFrameRate: Float = isHeld ? 15 : 30
         #expect(abs(frameRate - expectedFrameRate) < 1)
 
+        let transform = try await video.load(.preferredTransform)
+        #expect(abs(transform.b - 1) < 0.001)
+
         let samples = try await decode(audio, of: asset)
         let expected = 400 / timeScale
         #expect(abs(samples.frequency(rate: 48_000) - expected) < expected * 0.03)
@@ -55,7 +58,6 @@ struct MovieRecorderTests {
             url: .temporaryDirectory.appending(path: "\(UUID().uuidString).mov"),
             width: 640,
             height: 360,
-            rotationDegrees: 90,
             timeScale: mode.timeScale(factor: factor),
             captureFrameRate: mode.captureFrameRate(factor: factor),
             includesAudio: sound
@@ -69,6 +71,7 @@ struct MovieRecorderTests {
         sound: Bool
     ) async throws -> URL {
         let recorder = try makeRecorder(mode: mode, factor: factor, sound: sound)
+        recorder.rotationDegrees = 90
         let frameRate = mode.captureFrameRate(factor: factor)
         let tone = [Float].sine(400, seconds: seconds, rate: 48_000)
         let chunk = 1024

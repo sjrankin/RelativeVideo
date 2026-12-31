@@ -7,6 +7,8 @@ struct MovieRemuxer {
     let audioURL: URL?
     /// Ratio that video timestamps are multiplied by.
     let videoStretch: CMTime
+    /// How players are to rotate the picture.
+    let transform: CGAffineTransform
     /// Length of the finished movie.
     let duration: CMTime
 
@@ -98,7 +100,7 @@ struct MovieRemuxer {
         guard let source = try await asset.loadTracks(withMediaType: type).first else {
             throw RecordingError.noFrames
         }
-        let (formats, transform) = try await source.load(.formatDescriptions, .preferredTransform)
+        let formats = try await source.load(.formatDescriptions)
         let reader = try AVAssetReader(asset: asset)
         let output = AVAssetReaderTrackOutput(track: source, outputSettings: nil)
         reader.add(output)

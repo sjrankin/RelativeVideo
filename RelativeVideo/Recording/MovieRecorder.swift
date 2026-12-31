@@ -11,6 +11,8 @@ import OSLog
 /// Not thread safe: the owner must call it from a single isolation domain.
 final class MovieRecorder {
     let url: URL
+    /// Clockwise degrees that make the video upright. May be set any time before `finish`.
+    var rotationDegrees = 0.0
 
     private let videoURL: URL
     private let audioURL: URL
@@ -39,11 +41,16 @@ final class MovieRecorder {
         videoInput.isReadyForMoreMediaData
     }
 
+    /// Whether the writers can still take data. The system may shut down a writer that was
+    /// created long before it is used.
+    var isUsable: Bool {
+        [videoWriter, audioWriter].compactMap(\.self).allSatisfy { $0.status == .writing }
+    }
+
     init(
         url: URL,
         width: Int,
         height: Int,
-        rotationDegrees: Double,
         timeScale: Double,
         captureFrameRate: Int,
         includesAudio: Bool
@@ -74,7 +81,6 @@ final class MovieRecorder {
         ]
         videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
         videoInput.expectsMediaDataInRealTime = true
-        videoInput.transform = CGAffineTransform(rotationAngle: rotationDegrees * .pi / 180)
         guard videoWriter.canAdd(videoInput) else { throw RecordingError.cannotConfigureWriter }
         videoWriter.add(videoInput)
 
@@ -210,6 +216,7 @@ final class MovieRecorder {
             videoStretch: smoothedURL == nil
                 ? CMTime(value: CMTimeValue(intermediateFrameRate), timescale: rate)
                 : CMTime(value: 1, timescale: 1),
+            transform: CGAffineTransform(rotationAngle: rotationDegrees * .pi / 180),
             duration: CMTime(
                 value: CMTimeValue(frameRetimer.lastFrameIndex + 1),
                 timescale: rate

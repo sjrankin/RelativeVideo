@@ -143,7 +143,7 @@ final class CameraViewModel {
                 isLastVideoSaved = false
                 await saveLastVideo()
                 if finished.isMissingSmoothing, isLastVideoSaved {
-                    message = "Saved to Photos, but with repeated frames: smoothing failed."
+                    message = "Saved to Photos, but with repeated frames: interpolation failed."
                 }
             }
         } catch {
@@ -183,12 +183,8 @@ final class CameraViewModel {
         message = nil
         elapsed = 0
         outputDuration = 0
-        let name = "RelativeVideo-\(UUID().uuidString).mov"
         do {
-            try await engine.startRecording(
-                to: .documentsDirectory.appending(path: name),
-                rotationDegrees: captureRotationDegrees()
-            )
+            try await engine.startRecording(rotationDegrees: captureRotationDegrees())
             phase = .recording
             UIApplication.shared.isIdleTimerDisabled = true
         } catch {
